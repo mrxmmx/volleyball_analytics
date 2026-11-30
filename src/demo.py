@@ -44,7 +44,84 @@ def players_inside_court(xyxy, court_poly, margin=60):
         keep[i] = cv2.pointPolygonTest(court_poly, foot, True) >= -margin
     return keep
 
+def find_static_ball_spots(hits, radius=3, min_hits=6, min_span=100):
+    """hits: list of (frame, x, y). Returns [(x, y), ...] where 'balls' keep
+    reappearing at (almost) the same pixel over a long stretch of the video."""
+    spots = []
+    remaining = list(hits)
+    while remaining:
+        best = None
+        for _, ax, ay in remaining:
+            members = [h for h in remaining
+                       if (h[1] - ax) ** 2 + (h[2] - ay) ** 2 <= radius ** 2]
+            if best is None or len(members) > len(best[2]):
+                best = (ax, ay, members)
+        ax, ay, members = best
+        if len(members) < min_hits:
+            break
+        frames = [m[0] for m in members]
+        if max(frames) - min(frames) >= min_span:
+            spots.append((ax, ay))
+        remaining = [h for h in remaining if h not in members]
+    return spots
 
+
+def scan_static_ball_spots(ml_manager, video_path, step=2, conf=0.25):
+    """Pre-pass over the video: collect raw ball detections, return fake spots."""
+    cap = cv2.VideoCapture(str(video_path))
+    hits, idx = [], 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        idx += 1
+        if idx % step:
+            continue
+        _, ball, _ = ml_manager.detect_all(frame, conf_threshold=conf, iou_threshold=0.45)
+        if ball:
+            x, y = ball.bbox.center
+            hits.append((idx, float(x), float(y)))
+    cap.release()
+    return find_static_ball_spots(hits)
+
+
+class BallFilter:
+    """Rejects ball detections on known fake spots or after impossible jumps."""
+
+    def __init__(self, static_spots=(), spot_radius=8, max_jump=200, max_lost=25):
+        self.static_spots = list(static_spots)
+        self.spot_radius = spot_radius
+        self.max_jump = max_jump
+        self.max_lost = max_lost
+        self.last = None
+        self.last_frame = -10**9
+        self.last_reason = None
+
+    def lost_frames(self, frame_idx):
+        return frame_idx - self.last_frame
+
+    def accept(self, center, frame_idx):
+        x, y = float(center[0]), float(center[1])
+        self.last_reason = None
+
+        for sx, sy in self.static_spots:
+            if (x - sx) ** 2 + (y - sy) ** 2 <= self.spot_radius ** 2:
+                self.last_reason = "spot"
+                return False
+
+        if self.last is not None:
+            gap = frame_idx - self.last_frame
+            if gap <= self.max_lost:
+                dist = ((x - self.last[0]) ** 2 + (y - self.last[1]) ** 2) ** 0.5
+                if dist > self.max_jump * gap:
+                    self.last_reason = "jump"
+                    return False
+
+        self.last = (x, y)
+        self.last_frame = frame_idx
+        return True
+
+    
 def run_object_detection(ml_manager: MLManager,
                          video_path: str,
                          output_path: str,
@@ -105,6 +182,9 @@ def run_object_detection(ml_manager: MLManager,
     # Tracking state
     tracker = sv.ByteTrack()
     ball_trajectory = []
+    static_spots = scan_static_ball_spots(ml_manager, video_path)
+    print(f"Static false-ball spots: {static_spots}")
+    ball_filter = BallFilter(static_spots=static_spots)
     court_poly = court_polygon(court_calibration_json["court_corners"])
 
     track_seen = {}      # tracker_id -> frames seen
@@ -131,12 +211,20 @@ def run_object_detection(ml_manager: MLManager,
                 break
 
             frame_count += 1
-            # Detect all objects (actions, ball, players) using detect_all
+
             actions, ball, players = ml_manager.detect_all(
-                frame,
-                conf_threshold=0.25,
-                iou_threshold=0.45
+            frame,
+            conf_threshold=0.25,
+            iou_threshold=0.45
+
             )
+            
+            # Detect all objects (actions, ball, players) using detect_all
+            if ball and not ball_filter.accept(ball.bbox.center, frame_count):
+                ball = None
+            if ball_filter.lost_frames(frame_count) > 10:
+                ball_trajectory.clear()
+                
 
             # Annotate frame
             annotated_frame = frame.copy()
